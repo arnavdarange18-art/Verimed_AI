@@ -15,11 +15,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = Flask(__name__)
-if os.environ.get("VERCEL") and (not uses_postgres() or not os.environ.get("FLASK_SECRET_KEY")):
-    raise RuntimeError("Hosted VeriMed requires DATABASE_URL and FLASK_SECRET_KEY")
-app.secret_key = os.environ.get("FLASK_SECRET_KEY", "dev-only-change-me")
-if os.environ.get("VERCEL"):
+hosted = bool(os.environ.get("VERCEL"))
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") if hosted else os.environ.get("FLASK_SECRET_KEY", "dev-only-change-me")
+if hosted:
     app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=4 * 1024 * 1024)
+
+    @app.before_request
+    def require_hosted_configuration():
+        if not uses_postgres() or not app.secret_key:
+            return jsonify({"status": "unavailable", "error": "Database or session configuration is pending."}), 503
 import time
 
 # Cache-busting: bump this automatically on every server restart so
@@ -38,7 +42,7 @@ def load_user(user_id):
 
 
 # Make sure tables exist before anything else runs
-if not uses_postgres():
+if not hosted and not uses_postgres():
     db.init_db()
     auth.init_users_table()
     hp.init_passport_table()
