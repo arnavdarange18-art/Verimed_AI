@@ -1,91 +1,75 @@
 """
-PHASE 5a: SQLite storage for claim history.
-
-Zero-setup local database -- creates verimed.db automatically on first run.
+Claim history backed by PostgreSQL in deployment or SQLite locally.
 """
 
-import sqlite3
+from database import cursor
 import json
 from datetime import datetime
 
-DB_FILE = "verimed.db"
-
 
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            claim_text TEXT NOT NULL,
-            verdict TEXT NOT NULL,
-            confidence INTEGER,
-            explanation TEXT,
-            sources TEXT,
-            entities TEXT,
-            timestamp TEXT NOT NULL
-        )
-    """)
-    conn.commit()
-    conn.close()
+    with cursor() as execute:
+        execute("""
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                claim_text TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                confidence INTEGER,
+                explanation TEXT,
+                sources TEXT,
+                entities TEXT,
+                timestamp TEXT NOT NULL
+            )
+        """)
 
 
 def save_result(claim_text: str, result: dict):
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-    cur.execute(
-        """INSERT INTO history
-           (claim_text, verdict, confidence, explanation, sources, entities, timestamp)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (
-            claim_text,
-            result.get("verdict", "Unknown"),
-            result.get("confidence", 0),
-            result.get("explanation", ""),
-            json.dumps(result.get("sources", [])),
-            json.dumps([e["text"] for e in result.get("entities", [])]),
-            datetime.now().isoformat(timespec="seconds"),
-        ),
-    )
-    conn.commit()
-    conn.close()
+    with cursor() as execute:
+        execute(
+            """INSERT INTO history
+               (claim_text, verdict, confidence, explanation, sources, entities, timestamp)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                claim_text,
+                result.get("verdict", "Unknown"),
+                result.get("confidence", 0),
+                result.get("explanation", ""),
+                json.dumps(result.get("sources", [])),
+                json.dumps([e["text"] for e in result.get("entities", [])]),
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
 
 
 def get_history(limit: int = 50) -> list[dict]:
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT * FROM history ORDER BY id DESC LIMIT ?", (limit,)
-    )
-    rows = [dict(row) for row in cur.fetchall()]
-    conn.close()
+    with cursor(named=True) as execute:
+        rows = [dict(row) for row in execute(
+            "SELECT * FROM history ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()]
     return rows
 
 
 def get_trending_verdicts(limit: int = 5) -> list[dict]:
     """Most frequently checked claims (approximate, groups by exact text match)."""
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT claim_text, verdict, COUNT(*) as check_count, MAX(timestamp) as last_checked
-        FROM history
-        GROUP BY claim_text
-        ORDER BY check_count DESC, last_checked DESC
-        LIMIT ?
-    """, (limit,))
-    rows = [dict(row) for row in cur.fetchall()]
-    conn.close()
+    with cursor(named=True) as execute:
+        rows = [dict(row) for row in execute("""
+            SELECT claim_text, verdict, check_count, last_checked
+            FROM (
+                SELECT claim_text, verdict,
+                       COUNT(*) OVER (PARTITION BY claim_text) AS check_count,
+                       MAX(timestamp) OVER (PARTITION BY claim_text) AS last_checked,
+                       ROW_NUMBER() OVER (PARTITION BY claim_text ORDER BY id DESC) AS claim_rank
+                FROM history
+            ) AS ranked
+            WHERE claim_rank = 1
+            ORDER BY check_count DESC, last_checked DESC, claim_text
+            LIMIT ?
+        """, (limit,)).fetchall()]
     return rows
 
 
 def get_stats() -> dict:
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-    cur.execute("SELECT COUNT(*) FROM history")
-    total = cur.fetchone()[0]
-    cur.execute("SELECT verdict, COUNT(*) FROM history GROUP BY verdict")
-    by_verdict = dict(cur.fetchall())
-    conn.close()
+    with cursor() as execute:
+        total = execute("SELECT COUNT(*) FROM history").fetchone()[0]
+        by_verdict = dict(execute("SELECT verdict, COUNT(*) FROM history GROUP BY verdict").fetchall())
     return {"total_checked": total, "by_verdict": by_verdict}

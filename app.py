@@ -1,26 +1,25 @@
 from flask import Flask, render_template, request, jsonify, Response, redirect, url_for, flash, send_file
+import io
+import json
 import os
 
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 
-from verify_v2 import verify_claim
 import db
 import health_passport as hp
-import ocr_utils
-import spread_predictor
-import translate_utils
 import auth
 import pdf_export
-import sys, os
-PROJECT_ROOT = os.path.dirname(__file__)
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-from gnn.gnn_predict import predict_spread
-from gnn.visualization_graph import generate_visualization_graph
-from comparison import compute_method_comparison
+from database import cursor, uses_postgres
+from dotenv import load_dotenv
+
+load_dotenv()
 
 app = Flask(__name__)
+if os.environ.get("VERCEL") and (not uses_postgres() or not os.environ.get("FLASK_SECRET_KEY")):
+    raise RuntimeError("Hosted VeriMed requires DATABASE_URL and FLASK_SECRET_KEY")
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "dev-only-change-me")
+if os.environ.get("VERCEL"):
+    app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=4 * 1024 * 1024)
 import time
 
 # Cache-busting: bump this automatically on every server restart so
@@ -39,9 +38,21 @@ def load_user(user_id):
 
 
 # Make sure tables exist before anything else runs
-db.init_db()
-hp.init_passport_table()
-auth.init_users_table()
+if not uses_postgres():
+    db.init_db()
+    auth.init_users_table()
+    hp.init_passport_table()
+
+
+@app.get("/api/health")
+def api_health():
+    try:
+        with cursor() as execute:
+            execute("SELECT id FROM history LIMIT 0")
+    except Exception:
+        app.logger.exception("Database health check failed")
+        return jsonify({"status": "unavailable", "database": "unavailable"}), 503
+    return jsonify({"status": "ok", "database": "postgresql" if uses_postgres() else "sqlite"})
 
 # --- PAGE ROUTING ---
 
@@ -268,6 +279,11 @@ def emergency_view(share_token):
 @app.route('/api/verify', methods=['POST'])
 def api_verify():
     """Handles multimodal/multilingual inputs (Text, URL, Images via OCR)"""
+    if os.environ.get("VERCEL"):
+        from inference_proxy import forward_verification
+
+        return forward_verification()
+
     claim_text = request.form.get('claim', '').strip()
     language = request.form.get('language', 'en')
     ocr_used = False
@@ -278,6 +294,8 @@ def api_verify():
         image_bytes = image_file.read()
 
         try:
+            import ocr_utils
+
             extracted_text = ocr_utils.extract_text_from_image(image_bytes, language_code=language)
         except Exception:
             return jsonify({
@@ -310,9 +328,15 @@ def api_verify():
     # and OCR-extracted text.
     original_claim_text = claim_text
     if language != "en":
+        import translate_utils
+
         claim_text = translate_utils.translate_to_english(claim_text, language)
 
     try:
+        from comparison import compute_method_comparison
+        from gnn.gnn_predict import predict_spread
+        from verify_v2 import verify_claim
+
         result = verify_claim(claim_text)
 
         # Persist to history in English (keeps retrieval/history consistent)
@@ -447,12 +471,14 @@ def api_tts():
 @app.route('/api/history', methods=['GET'])
 def api_history():
     limit = request.args.get('limit', default=20, type=int)
+    limit = min(100, max(1, limit))
     return jsonify(db.get_history(limit=limit))
 
 
 @app.route('/api/trending', methods=['GET'])
 def api_trending():
     limit = request.args.get('limit', default=5, type=int)
+    limit = min(100, max(1, limit))
     return jsonify(db.get_trending_verdicts(limit=limit))
 
 
@@ -549,9 +575,11 @@ def api_delete_report(report_id):
 @login_required
 def api_download_report(report_id):
     report = hp.get_report_by_id(int(current_user.id), report_id)
-    if not report or not os.path.exists(report['stored_path']):
-        return jsonify({"error": "Report not found."}), 404
-    return send_file(report['stored_path'], as_attachment=True, download_name=report['filename'])
+    if report and report["content"] is not None:
+        return send_file(io.BytesIO(report["content"]), as_attachment=True, download_name=report["filename"])
+    if report and report["stored_path"] and os.path.isfile(report["stored_path"]):
+        return send_file(os.path.abspath(report["stored_path"]), as_attachment=True, download_name=report["filename"])
+    return jsonify({"error": "Report not found."}), 404
 
 
 @app.route('/api/passport/pdf', methods=['GET'])

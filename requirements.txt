@@ -1,36 +1,8 @@
-# ==== PHASE 1-3: Core pipeline (install this first) ====
 Flask
-groq
-chromadb
-sentence-transformers
-python-dotenv
-streamlit
-
-# ==== PHASE 4: NER ====
-transformers
-torch
-
-# ==== PHASE 6: GNN + spread risk graph analysis ====
-torch-geometric
-networkx
-
-# ==== PHASE 7: OCR ====
-easyocr
-
-# ==== Translation (multilingual claims) ====
-deep-translator
-
-# ==== Data sources ====
-requests
-biopython
-
-# ==== Health Passport (Day 4) ====
-qrcode[pil]
-
-# ==== Auth + PDF Export (Login/Register feature) ====
 flask-login
+python-dotenv
+requests
+qrcode[pil]
 fpdf2
-
-# ==== Dev tool: building the seed dataset from real published datasets ====
-# Only needed if you re-run build_seed_dataset.py -- not required to run the app itself
-datasets
+psycopg[binary]>=3.2,<4
+gTTS

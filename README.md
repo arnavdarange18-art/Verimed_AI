@@ -117,7 +117,7 @@ source venv/bin/activate
 
 ### 2. Install dependencies
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-ml.txt
 ```
 
 ### 3. Add your Groq API key
@@ -142,6 +142,8 @@ Visit `http://127.0.0.1:5000`.
 **First run notes:** the BioBERT NER model and EasyOCR's detection models download automatically on first use (a few hundred MB total, one-time).
 
 ---
+
+For hosted configuration, see [Deployment](DEPLOYMENT.md).
 
 ## Known Limitations (by design, disclosed honestly)
 

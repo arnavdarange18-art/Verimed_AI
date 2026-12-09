@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+.venv
+venv
+chroma_db
+uploads
+**/__pycache__
+*.db

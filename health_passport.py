@@ -16,6 +16,7 @@ only emergency-relevant fields, not the full account or uploaded documents.
 """
 
 import sqlite3
+from database import DB_FILE, cursor
 import io
 import os
 import secrets
@@ -23,84 +24,75 @@ from datetime import datetime
 
 import qrcode
 
-DB_FILE = "verimed.db"
-UPLOAD_DIR = "uploads/medical_reports"
-
-
-def _connect():
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    return conn
-
 
 def init_passport_table():
-    conn = _connect()
-    cur = conn.cursor()
+    with cursor() as execute:
+        execute("""
+            CREATE TABLE IF NOT EXISTS health_passport (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL UNIQUE,
+                full_name TEXT,
+                blood_group TEXT,
+                date_of_birth TEXT,
+                allergies TEXT,
+                chronic_conditions TEXT,
+                current_medicines TEXT,
+                emergency_contact_name TEXT,
+                emergency_contact_phone TEXT,
+                share_token TEXT,
+                updated_at TEXT
+            )
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS health_passport (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL UNIQUE,
-            full_name TEXT,
-            blood_group TEXT,
-            date_of_birth TEXT,
-            allergies TEXT,
-            chronic_conditions TEXT,
-            current_medicines TEXT,
-            emergency_contact_name TEXT,
-            emergency_contact_phone TEXT,
-            share_token TEXT,
-            updated_at TEXT
-        )
-    """)
+        # Backward-compatible schema upgrade for older databases.
+        for column_name in ["user_id", "share_token", "updated_at"]:
+            try:
+                execute(f"SELECT {column_name} FROM health_passport LIMIT 1")
+            except sqlite3.OperationalError:
+                if column_name == "user_id":
+                    execute("ALTER TABLE health_passport ADD COLUMN user_id INTEGER")
+                else:
+                    execute(f"ALTER TABLE health_passport ADD COLUMN {column_name} TEXT")
 
-    # Backward-compatible schema upgrade for older databases.
-    for column_name in ["user_id", "share_token", "updated_at"]:
-        try:
-            cur.execute(f"SELECT {column_name} FROM health_passport LIMIT 1")
-        except sqlite3.OperationalError:
-            if column_name == "user_id":
-                cur.execute("ALTER TABLE health_passport ADD COLUMN user_id INTEGER")
-            else:
-                cur.execute(f"ALTER TABLE health_passport ADD COLUMN {column_name} TEXT")
+        execute("""
+            CREATE TABLE IF NOT EXISTS surgeries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                year TEXT,
+                description TEXT,
+                created_at TEXT
+            )
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS surgeries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            year TEXT,
-            description TEXT,
-            created_at TEXT
-        )
-    """)
+        execute("""
+            CREATE TABLE IF NOT EXISTS vaccinations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                vaccine_name TEXT,
+                month TEXT,
+                year TEXT,
+                created_at TEXT
+            )
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS vaccinations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            vaccine_name TEXT,
-            month TEXT,
-            year TEXT,
-            created_at TEXT
-        )
-    """)
+        execute("""
+            CREATE TABLE IF NOT EXISTS medical_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                filename TEXT,
+                stored_path TEXT,
+                content BLOB,
+                category TEXT,
+                month TEXT,
+                year TEXT,
+                uploaded_at TEXT
+            )
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS medical_reports (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            filename TEXT,
-            stored_path TEXT,
-            category TEXT,
-            month TEXT,
-            year TEXT,
-            uploaded_at TEXT
-        )
-    """)
-
-    conn.commit()
-    conn.close()
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
+        execute("CREATE UNIQUE INDEX IF NOT EXISTS passport_user_idx ON health_passport (user_id)")
+        columns = {row[1] for row in execute("PRAGMA table_info(medical_reports)")}
+        if "content" not in columns:
+            execute("ALTER TABLE medical_reports ADD COLUMN content BLOB")
 
 
 # ---------------------------------------------------------------------------
@@ -108,57 +100,42 @@ def init_passport_table():
 # ---------------------------------------------------------------------------
 
 def save_passport(user_id: int, data: dict):
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT id, share_token FROM health_passport WHERE user_id = ?", (user_id,))
-    existing = cur.fetchone()
     now = datetime.now().isoformat(timespec="seconds")
-
-    if existing:
-        cur.execute("""
-            UPDATE health_passport SET
-                full_name=?, blood_group=?, date_of_birth=?, allergies=?,
-                chronic_conditions=?, current_medicines=?,
-                emergency_contact_name=?, emergency_contact_phone=?, updated_at=?
-            WHERE user_id=?
-        """, (
-            data["full_name"], data["blood_group"], data["date_of_birth"],
-            data["allergies"], data["chronic_conditions"], data["current_medicines"],
-            data["emergency_contact_name"], data["emergency_contact_phone"], now,
-            user_id,
-        ))
-    else:
-        share_token = secrets.token_urlsafe(16)
-        cur.execute("""
+    with cursor() as execute:
+        execute("""
             INSERT INTO health_passport
             (user_id, full_name, blood_group, date_of_birth, allergies, chronic_conditions,
              current_medicines, emergency_contact_name, emergency_contact_phone, share_token, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (user_id) DO UPDATE SET
+                full_name = excluded.full_name,
+                blood_group = excluded.blood_group,
+                date_of_birth = excluded.date_of_birth,
+                allergies = excluded.allergies,
+                chronic_conditions = excluded.chronic_conditions,
+                current_medicines = excluded.current_medicines,
+                emergency_contact_name = excluded.emergency_contact_name,
+                emergency_contact_phone = excluded.emergency_contact_phone,
+                share_token = COALESCE(health_passport.share_token, excluded.share_token),
+                updated_at = excluded.updated_at
         """, (
             user_id, data["full_name"], data["blood_group"], data["date_of_birth"],
             data["allergies"], data["chronic_conditions"], data["current_medicines"],
-            data["emergency_contact_name"], data["emergency_contact_phone"], share_token, now,
+            data["emergency_contact_name"], data["emergency_contact_phone"],
+            secrets.token_urlsafe(16), now,
         ))
-    conn.commit()
-    conn.close()
 
 
 def get_passport(user_id: int) -> dict | None:
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM health_passport WHERE user_id = ?", (user_id,))
-    row = cur.fetchone()
-    conn.close()
+    with cursor(named=True) as execute:
+        row = execute("SELECT * FROM health_passport WHERE user_id = ?", (user_id,)).fetchone()
     return dict(row) if row else None
 
 
 def get_passport_by_token(share_token: str) -> dict | None:
     """Used by the public /emergency/<token> view -- no auth required."""
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM health_passport WHERE share_token = ?", (share_token,))
-    row = cur.fetchone()
-    conn.close()
+    with cursor(named=True) as execute:
+        row = execute("SELECT * FROM health_passport WHERE share_token = ?", (share_token,)).fetchone()
     return dict(row) if row else None
 
 
@@ -167,31 +144,22 @@ def get_passport_by_token(share_token: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 def add_surgery(user_id: int, year: str, description: str):
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO surgeries (user_id, year, description, created_at) VALUES (?, ?, ?, ?)",
-        (user_id, year, description, datetime.now().isoformat(timespec="seconds")),
-    )
-    conn.commit()
-    conn.close()
+    with cursor() as execute:
+        execute(
+            "INSERT INTO surgeries (user_id, year, description, created_at) VALUES (?, ?, ?, ?)",
+            (user_id, year, description, datetime.now().isoformat(timespec="seconds")),
+        )
 
 
 def get_surgeries(user_id: int) -> list[dict]:
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM surgeries WHERE user_id = ? ORDER BY year DESC", (user_id,))
-    rows = [dict(r) for r in cur.fetchall()]
-    conn.close()
+    with cursor(named=True) as execute:
+        rows = [dict(row) for row in execute("SELECT * FROM surgeries WHERE user_id = ? ORDER BY year DESC", (user_id,)).fetchall()]
     return rows
 
 
 def delete_surgery(user_id: int, surgery_id: int):
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM surgeries WHERE id = ? AND user_id = ?", (surgery_id, user_id))
-    conn.commit()
-    conn.close()
+    with cursor() as execute:
+        execute("DELETE FROM surgeries WHERE id = ? AND user_id = ?", (surgery_id, user_id))
 
 
 # ---------------------------------------------------------------------------
@@ -199,31 +167,22 @@ def delete_surgery(user_id: int, surgery_id: int):
 # ---------------------------------------------------------------------------
 
 def add_vaccination(user_id: int, vaccine_name: str, month: str, year: str):
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO vaccinations (user_id, vaccine_name, month, year, created_at) VALUES (?, ?, ?, ?, ?)",
-        (user_id, vaccine_name, month, year, datetime.now().isoformat(timespec="seconds")),
-    )
-    conn.commit()
-    conn.close()
+    with cursor() as execute:
+        execute(
+            "INSERT INTO vaccinations (user_id, vaccine_name, month, year, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, vaccine_name, month, year, datetime.now().isoformat(timespec="seconds")),
+        )
 
 
 def get_vaccinations(user_id: int) -> list[dict]:
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM vaccinations WHERE user_id = ? ORDER BY year DESC", (user_id,))
-    rows = [dict(r) for r in cur.fetchall()]
-    conn.close()
+    with cursor(named=True) as execute:
+        rows = [dict(row) for row in execute("SELECT * FROM vaccinations WHERE user_id = ? ORDER BY year DESC", (user_id,)).fetchall()]
     return rows
 
 
 def delete_vaccination(user_id: int, vaccination_id: int):
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM vaccinations WHERE id = ? AND user_id = ?", (vaccination_id, user_id))
-    conn.commit()
-    conn.close()
+    with cursor() as execute:
+        execute("DELETE FROM vaccinations WHERE id = ? AND user_id = ?", (vaccination_id, user_id))
 
 
 # ---------------------------------------------------------------------------
@@ -231,68 +190,42 @@ def delete_vaccination(user_id: int, vaccination_id: int):
 # ---------------------------------------------------------------------------
 
 def save_report_file(user_id: int, file_storage, category: str, month: str, year: str) -> dict:
-    """
-    file_storage: a Flask FileStorage object (from request.files[...]).
-    Saves the file to disk under a per-user subfolder and records metadata.
-    """
-    user_folder = os.path.join(UPLOAD_DIR, str(user_id))
-    os.makedirs(user_folder, exist_ok=True)
-
-    # Prefix with a timestamp so same-named uploads don't collide
-    safe_name = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{file_storage.filename}"
-    stored_path = os.path.join(user_folder, safe_name)
-    file_storage.save(stored_path)
-
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO medical_reports (user_id, filename, stored_path, category, month, year, uploaded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (
-        user_id, file_storage.filename, stored_path, category, month, year,
-        datetime.now().isoformat(timespec="seconds"),
-    ))
-    conn.commit()
-    report_id = cur.lastrowid
-    conn.close()
-
-    return {
-        "id": report_id, "filename": file_storage.filename, "category": category,
-        "month": month, "year": year,
-    }
+    """Store report contents and metadata in the same transaction."""
+    with cursor() as execute:
+        report_id = execute("""
+            INSERT INTO medical_reports (user_id, filename, content, category, month, year, uploaded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
+        """, (
+            user_id, file_storage.filename, file_storage.read(), category, month, year,
+            datetime.now().isoformat(timespec="seconds"),
+        )).fetchone()[0]
+    return {"id": report_id, "filename": file_storage.filename, "category": category,
+            "month": month, "year": year}
 
 
 def get_reports(user_id: int) -> list[dict]:
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT * FROM medical_reports WHERE user_id = ? ORDER BY year DESC, month DESC",
-        (user_id,),
-    )
-    rows = [dict(r) for r in cur.fetchall()]
-    conn.close()
+    with cursor(named=True) as execute:
+        rows = [dict(row) for row in execute(
+            "SELECT id, user_id, filename, category, month, year, uploaded_at FROM medical_reports WHERE user_id = ? ORDER BY year DESC, month DESC",
+            (user_id,),
+        ).fetchall()]
     return rows
 
 
 def get_report_by_id(user_id: int, report_id: int) -> dict | None:
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM medical_reports WHERE id = ? AND user_id = ?", (report_id, user_id))
-    row = cur.fetchone()
-    conn.close()
+    with cursor(named=True) as execute:
+        row = execute("SELECT * FROM medical_reports WHERE id = ? AND user_id = ?", (report_id, user_id)).fetchone()
     return dict(row) if row else None
 
 
 def delete_report(user_id: int, report_id: int):
+    # Legacy local reports may still have a file on disk.
     report = get_report_by_id(user_id, report_id)
-    if report and os.path.exists(report["stored_path"]):
+    if report and report["stored_path"] and os.path.exists(report["stored_path"]):
         os.remove(report["stored_path"])
 
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM medical_reports WHERE id = ? AND user_id = ?", (report_id, user_id))
-    conn.commit()
-    conn.close()
+    with cursor() as execute:
+        execute("DELETE FROM medical_reports WHERE id = ? AND user_id = ?", (report_id, user_id))
 
 
 # ---------------------------------------------------------------------------

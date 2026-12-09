@@ -1,0 +1,8 @@
+data/
+gnn/
+chroma_db/
+uploads/
+requirements-ml.txt
+Dockerfile
+inference_worker.py
+*.db

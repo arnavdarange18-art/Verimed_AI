@@ -1,0 +1,13 @@
+-r requirements.txt
+groq
+chromadb
+sentence-transformers
+transformers
+torch
+torch-geometric
+networkx
+easyocr
+deep-translator
+streamlit
+biopython
+datasets

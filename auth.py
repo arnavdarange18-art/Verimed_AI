@@ -11,12 +11,10 @@ password reset flow, no rate limiting on login attempts. Be upfront about
 that if asked -- it's a normal, expected scope cut, not a hidden flaw.
 """
 
-import sqlite3
+from database import DB_FILE, cursor
 from datetime import datetime
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_login import UserMixin
-
-DB_FILE = "verimed.db"
 
 
 class User(UserMixin):
@@ -28,50 +26,38 @@ class User(UserMixin):
 
 
 def init_users_table():
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-    """)
-    conn.commit()
-    conn.close()
+    with cursor() as execute:
+        execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
 
 
 def create_user(name: str, email: str, password: str) -> "User | None":
     """Returns the created User, or None if the email is already registered."""
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-    cur.execute("SELECT id FROM users WHERE email = ?", (email.lower().strip(),))
-    if cur.fetchone():
-        conn.close()
-        return None  # email already taken
-
+    name = name.strip()
+    email = email.lower().strip()
     password_hash = generate_password_hash(password)
     now = datetime.now().isoformat(timespec="seconds")
-    cur.execute(
-        "INSERT INTO users (name, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-        (name.strip(), email.lower().strip(), password_hash, now),
-    )
-    conn.commit()
-    user_id = cur.lastrowid
-    conn.close()
-    return User(user_id, name.strip(), email.lower().strip())
+    with cursor() as execute:
+        row = execute(
+            """INSERT INTO users (name, email, password_hash, created_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT (email) DO NOTHING RETURNING id""",
+            (name, email, password_hash, now),
+        ).fetchone()
+    return User(row[0], name, email) if row else None
 
 
 def verify_login(email: str, password: str) -> "User | None":
     """Returns the User if email+password match, else None."""
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM users WHERE email = ?", (email.lower().strip(),))
-    row = cur.fetchone()
-    conn.close()
+    with cursor(named=True) as execute:
+        row = execute("SELECT * FROM users WHERE email = ?", (email.lower().strip(),)).fetchone()
 
     if not row:
         return None
@@ -83,12 +69,10 @@ def verify_login(email: str, password: str) -> "User | None":
 
 def get_user_by_id(user_id: str) -> "User | None":
     """Required by Flask-Login's user_loader callback."""
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM users WHERE id = ?", (user_id,))
-    row = cur.fetchone()
-    conn.close()
+    if not user_id.isascii() or not user_id.isdecimal() or len(user_id) > 18:
+        return None
+    with cursor(named=True) as execute:
+        row = execute("SELECT * FROM users WHERE id = ?", (int(user_id),)).fetchone()
 
     if not row:
         return None
